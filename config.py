@@ -1,5 +1,6 @@
-"""삭발봇 설정 — 서버마다 바뀌는 값은 전부 여기(또는 .env)에서 관리"""
+"""랏코봇 설정 — 서버마다 바뀌는 값은 전부 여기(또는 .env)에서 관리"""
 import os
+import re
 
 from dotenv import load_dotenv
 
@@ -7,15 +8,21 @@ load_dotenv()
 
 
 def _int_env(name: str, default: int = 0) -> int:
-    v = os.getenv(name, "").strip()
+    v = os.getenv(name, "").strip().strip("'\"")
     return int(v) if v.isdigit() else default
 
 
+def _clean_supabase_url(raw: str) -> str:
+    url = raw.strip().strip("'\"").rstrip("/")
+    # 실수로 /rest/v1 등이 붙어 들어와도 PGRST125 에러가 나지 않도록 자동 정규화
+    return re.sub(r"/rest/v1/?$", "", url)
+
+
 # ── 필수 ──────────────────────────────────────────────
-TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
-SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+TOKEN = os.getenv("DISCORD_TOKEN", "").strip().strip("'\"")
+SUPABASE_URL = _clean_supabase_url(os.getenv("SUPABASE_URL", ""))
 # 봇은 서버에서만 돌아가므로 service_role 키를 쓴다 (봇 전용 DB 함수는 이 키로만 실행 가능)
-SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "").strip()
+SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_KEY", "").strip().strip("'\"")
 
 if not TOKEN:
     raise RuntimeError("DISCORD_TOKEN 환경변수가 설정되지 않았습니다.")
@@ -52,24 +59,21 @@ if _ANOKO_ROLE_ID:
     ROLE_TEAM_MAP[_ANOKO_ROLE_ID] = "anoko"
 
 # ── 멤버 동기화 / 채팅 집계 ───────────────────────────
-# 서버를 나간 사람은 바로 지우지 않고 이 기간이 지나면 DB에서 삭제 (0 = 다음 정리 때 바로 삭제)
 LEAVE_PURGE_DAYS = _int_env("LEAVE_PURGE_DAYS", 7)
-CHAT_FLUSH_SECONDS = _int_env("CHAT_FLUSH_SECONDS", 30)  # 채팅 수를 모아서 DB에 일괄 반영하는 주기(초)
+CHAT_FLUSH_SECONDS = _int_env("CHAT_FLUSH_SECONDS", 30)
 
 # ── 내전 ──────────────────────────────────────────────
-OW_MMR_STEP = 20            # 옵치 수동 기록 시 1회당 포지션 MMR ±
-LOBBY_EXPIRE_HOURS = 48     # 이 시간이 지난 대기실/결과 화면은 정리
+OW_MMR_STEP = 20
+LOBBY_EXPIRE_HOURS = 48
 
 # ── 오버워치 인게임 랭크 (OverFast API) ───────────────
 OVERFAST_URL = os.getenv("OVERFAST_URL", "https://overfast-api.tekrop.fr").rstrip("/")
-OW_RANK_REFRESH_HOUR = 5    # 매일 이 시각(KST)에 연동된 배틀태그 랭크 갱신
+OW_RANK_REFRESH_HOUR = 5
 
-# ── 삭발봇 대화 (OpenAI 호환: Groq / OpenAI) ──────────
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()   # 비우면 대화 기능만 꺼짐
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
-OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-ASK_REASONING_EFFORT = os.getenv("ASK_REASONING_EFFORT", "").strip()
-ASK_DAILY_LIMIT = _int_env("ASK_DAILY_LIMIT", 20)           # 1인 하루 질문 수 (소유자는 무제한)
+# ── 하치와레 AI 대화 (Google Gemini API) ──────────────
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip().strip("'\"")  # 비우면 대화 기능만 꺼짐
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip().strip("'\"")
+ASK_DAILY_LIMIT = _int_env("ASK_DAILY_LIMIT", 20)           # 1인 하루 대화 수 (소유자는 무제한)
 ASK_COOLDOWN = 5                                            # 연속 질문 간격(초)
-ASK_MAX_TOKENS = 600                                        # 답변 최대 길이
+ASK_MAX_TOKENS = 1024                                       # 추론 토큰 포함 여유 한도
 ASK_HISTORY_MAX_USERS = 50                                  # 메모리에 유지할 최대 대화 유저 수
