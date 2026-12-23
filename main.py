@@ -1,62 +1,89 @@
 import asyncio
+import logging
+
 import discord
 from discord.ext import commands
+
 import config
-from db_manager import DBManager  # 1. DBManager 클래스 임포트
+from core.db import DB
+from core.overfast import OverFast
 
-intents = discord.Intents.all()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("rakko")
 
-# 📌 소유자로 지정할 유저들의 디스코드 숫자 ID를 입력하세요 (기존 소유자 본인 ID 포함 필수)
-OWNER_IDS = {
-    449924737561395201,  # 기존 소유자 ID
-    658181149973282837,  # 추가할 소유자 ID
-}
-
-bot = commands.Bot(
-    command_prefix=config.DEFAULT_PREFIX,
-    intents=intents,
-    owner_ids=OWNER_IDS,
+COGS = (
+    "cogs.members",      # 입·퇴장 동기화 + 채팅 집계 + 생일
+    "cogs.profile",      # 등록/수정/조회/옵치연동/소유자 명령어
+    "cogs.lobby",        # 내전 모집·팀 편성·결과
+    "cogs.history",      # 전적/되돌리기/밸런스통계
+    "cogs.map_picker",   # 랜덤맵
+    "cogs.hero_picker",  # 랜덤캐릭터
+    "cogs.ask",          # 삭발봇 대화 (OpenAI 호환)
 )
 
-# 2. bot 객체에 DBManager 인스턴스를 미리 연결 (cogs 로드 전 필수)
-bot.db = DBManager()
 
+class RakkoBot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        intents.members = True          # 입·퇴장 및 역할 감지 (SERVER MEMBERS INTENT 필요)
+        intents.message_content = True  # ! 접두사 명령어 및 멘션 대화
+        # 메시지 수정/삭제 캐시를 쓰지 않으므로 max_messages=None 으로 RAM 사용량 절감
+        super().__init__(
+            command_prefix=config.PREFIX,
+            intents=intents,
+            owner_ids=config.OWNER_IDS,
+            max_messages=None,
+        )
+        self.db = DB(config.SUPABASE_URL, config.SUPABASE_KEY)
+        self.ow = OverFast(config.OVERFAST_URL)
 
-@bot.event
-async def on_ready():
-    print("==========================================", flush=True)
-    print(f"🤖 봇 성공적으로 로그인 완료: {bot.user.name}", flush=True)
+    async def setup_hook(self):
+        await self.db.start()
+        for cog in COGS:
+            try:
+                await self.load_extension(cog)
+                log.info("✅ %s 로드", cog)
+            except Exception:
+                log.exception("❌ %s 로드 실패", cog)
+        try:
+            synced = await self.tree.sync()
+            log.info("🔄 슬래시 커맨드 %d개 동기화", len(synced))
+        except Exception:
+            log.exception("슬래시 커맨드 동기화 실패")
 
-    try:
-        synced = await bot.tree.sync()
-        print(f"🔄 슬래시 커맨드 {len(synced)}개 동기화 완료!", flush=True)
-    except Exception as e:
-        print(f"❌ 슬래시 커맨드 동기화 실패: {e}", flush=True)
-    print("==========================================", flush=True)
+    async def close(self):
+        await super().close()  # 코그 언로드(채팅 집계 마지막 반영) 후 연결 정리
+        await self.db.close()
+        await self.ow.close()
+
+    def main_guild(self) -> discord.Guild | None:
+        if config.GUILD_ID:
+            return self.get_guild(config.GUILD_ID)
+        return self.guilds[0] if self.guilds else None
+
+    async def on_ready(self):
+        log.info("🤖 로그인: %s (서버 %d개)", self.user, len(self.guilds))
+
+    async def on_command_error(self, ctx: commands.Context, error: commands.CommandError):
+        if ctx.command and ctx.command.has_error_handler():
+            return
+        if isinstance(error, commands.NotOwner):
+            await ctx.send("❌ 소유자만 사용할 수 있는 명령어입니다.", ephemeral=True)
+        elif isinstance(error, commands.NoPrivateMessage):
+            await ctx.send("❌ 서버 채널에서만 쓸 수 있어요.", ephemeral=True)
+        elif isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
+            await ctx.send(f"❌ 입력이 올바르지 않아요. `/{ctx.command}` 설명을 확인해 주세요.", ephemeral=True)
+        elif not isinstance(error, commands.CommandNotFound):
+            log.error("명령어 오류 (%s): %s", ctx.command, error, exc_info=error)
+            try:
+                await ctx.send("❌ 처리 중 오류가 발생했어요. 잠시 후 다시 시도해 주세요.", ephemeral=True)
+            except discord.HTTPException:
+                pass
 
 
 async def main():
+    bot = RakkoBot()
     async with bot:
-        cogs = [
-            "cogs.custom_game",
-            "cogs.map_picker",
-            "cogs.hero_picker",
-            "cogs.player_info",
-            "cogs.chat_tracker",
-            "cogs.birthday",
-            "cogs.schedule",
-            "cogs.match_history",
-            "cogs.betting"
-        ]
-
-        # 각 Cog 모듈 로드
-        for cog in cogs:
-            try:
-                await bot.load_extension(cog)
-                print(f"✅ [{cog}] 로드 성공!", flush=True)
-            except Exception as e:
-                print(f"❌ [{cog}] 로드 실패 원인: {e}", flush=True)
-
         await bot.start(config.TOKEN)
 
 
