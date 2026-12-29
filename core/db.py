@@ -202,6 +202,34 @@ class DB:
         cut = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
         return len(await self.delete("bot_lobbies", updated_at=f"lt.{cut}"))
 
+    # ── 통화방 일일 이용 시간 ─────────────────────────
+    async def load_voice_daily(self, day_kst: str) -> dict[int, int]:
+        rows = await self.select("bot_voice_daily", select="discord_id,used_seconds", day_kst=f"eq.{day_kst}")
+        out = {}
+        for r in rows:
+            try:
+                out[int(r["discord_id"])] = int(r.get("used_seconds") or 0)
+            except (TypeError, ValueError):
+                pass
+        return out
+
+    async def save_voice_daily(self, day_kst: str, usages: dict[int, int]):
+        if not usages:
+            return
+        rows = [
+            {
+                "day_kst": day_kst,
+                "discord_id": str(uid),
+                "used_seconds": max(0, int(sec)),
+                "updated_at": "now()",
+            }
+            for uid, sec in usages.items()
+        ]
+        await self.insert("bot_voice_daily", rows, upsert_on="day_kst,discord_id")
+
+    async def delete_old_voice_daily(self, before_day_kst: str) -> int:
+        return len(await self.delete("bot_voice_daily", day_kst=f"lt.{before_day_kst}"))
+
 
 def team_of(member, role_team_map: dict | None = None) -> str | None:
     mapping = config.ROLE_TEAM_MAP if role_team_map is None else role_team_map

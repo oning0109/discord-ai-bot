@@ -1,9 +1,13 @@
-"""특정 통화방 장기 체류(3시간 이상) 자동 퇴장
+"""특정 통화방 일일 누적 이용 시간 제한 (KST 기준 하루 총 6시간)
 
-* config.VOICE_TIMEOUT_CHANNEL_IDS 에 포함된 통화방 입장 시각을 메모리에서 추적한다.
-* 봇이 이미 켜져 있을 때 들어가 있던 인원도 on_ready 시점 기준으로 추적을 시작한다.
-* config.VOICE_TIMEOUT_SECONDS 이상 머무르면 통화방에서 연결을 해제(move_to(None))한다.
+* config.VOICE_TIMEOUT_CHANNEL_IDS 에 포함된 통화방 이용 시간을 유저별로 KST 날짜 단위로 합산한다.
+* 중간에 나갔다가 다시 들어가거나 대상 통화방 간에 이동해도 같은 날 누적 시간이 유지된다.
+* 하루 총 이용 시간이 config.VOICE_TIMEOUT_SECONDS(기본 6시간)에 도달하면 즉시 퇴장시키며,
+  같은 날 다시 입장해도 즉시 퇴장시킨다.
+* 누적 시간은 메모리에서 집계하고 주기적으로 DB(bot_voice_daily)에 저장해 봇 재시작 후에도 유지된다.
 """
+import asyncio
+import datetime
 import logging
 import time
 
@@ -13,44 +17,155 @@ from discord.ext import commands, tasks
 import config
 
 log = logging.getLogger("rakko.voice_timeout")
+KST = datetime.timezone(datetime.timedelta(hours=9))
+
+
+def _today_kst() -> str:
+    return datetime.datetime.now(KST).strftime("%Y-%m-%d")
+
+
+def _old_cutoff_kst(days: int = 7) -> str:
+    return (datetime.datetime.now(KST) - datetime.timedelta(days=days)).strftime("%Y-%m-%d")
 
 
 class VoiceTimeout(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        # user_id → (channel_id, joined_monotonic)
-        self._joined: dict[int, tuple[int, float]] = {}
+        self.db = bot.db
+        self._day: str = _today_kst()
+        self._used: dict[int, float] = {}     # user_id → 오늘 누적된 초(이미 정산된 시간)
+        self._joined: dict[int, float] = {}   # user_id → 현재 활성 구간 시작 monotonic()
+        self._dirty: set[int] = set()         # DB 반영 대기 user_id
+        self._loaded = False
+        self._load_lock = asyncio.Lock()
 
     async def cog_load(self):
         if self.bot.is_ready():
-            self._seed_existing()
+            await self._ensure_loaded()
         self.check_timeouts.change_interval(seconds=config.VOICE_TIMEOUT_CHECK_SECONDS)
         self.check_timeouts.start()
 
     async def cog_unload(self):
         self.check_timeouts.cancel()
+        now = time.monotonic()
+        for uid in list(self._joined):
+            self._bank_active(uid, now, keep_active=False)
+        await self._flush()
+        self._used.clear()
         self._joined.clear()
+        self._dirty.clear()
+        self._loaded = False
 
     def _is_main(self, guild: discord.Guild | None) -> bool:
         main = self.bot.main_guild()
         return guild is not None and main is not None and guild.id == main.id
 
-    def _seed_existing(self):
+    def _total_today(self, uid: int, now: float) -> float:
+        base = self._used.get(uid, 0.0)
+        if uid in self._joined:
+            base += max(0.0, now - self._joined[uid])
+        return base
+
+    def _bank_active(self, uid: int, now: float, *, keep_active: bool) -> float:
+        if uid not in self._joined:
+            return self._used.get(uid, 0.0)
+        elapsed = max(0.0, now - self._joined[uid])
+        total = self._used.get(uid, 0.0) + elapsed
+        self._used[uid] = total
+        if keep_active:
+            self._joined[uid] = now
+        else:
+            self._joined.pop(uid, None)
+        if elapsed > 0:
+            self._dirty.add(uid)
+        return total
+
+    async def _flush(self):
+        if not self._dirty:
+            return
+        dirty_ids = list(self._dirty)
+        self._dirty.clear()
+        payload = {uid: int(self._used.get(uid, 0)) for uid in dirty_ids}
+        try:
+            await self.db.save_voice_daily(self._day, payload)
+        except Exception as e:
+            log.error("일일 통화방 이용 시간 저장 실패 (%d명, 다음 주기에 재시도): %s", len(payload), e)
+            self._dirty.update(dirty_ids)
+
+    async def _rollover_if_needed(self, now: float):
+        cur_day = _today_kst()
+        if cur_day == self._day:
+            return
+        for uid in list(self._joined):
+            self._bank_active(uid, now, keep_active=True)
+        await self._flush()
+        old_day = self._day
+        self._day = cur_day
+        self._used.clear()
+        self._dirty.clear()
+        for uid in list(self._joined):
+            self._joined[uid] = now
+        log.info("🕛 통화방 일일 이용 시간 초기화 (KST %s → %s)", old_day, cur_day)
+        try:
+            await self.db.delete_old_voice_daily(_old_cutoff_kst(7))
+        except Exception as e:
+            log.warning("오래된 통화방 이용 기록 정리 실패: %s", e)
+
+    async def _disconnect(self, member: discord.Member, reason: str) -> bool:
+        ch = member.voice.channel if member.voice else None
+        if ch is None:
+            return True
+        ch_name = ch.name
+        try:
+            await member.move_to(None, reason=reason)
+            log.info("🔇 일일 통화방 한도(%d시간) 초과 퇴장: %s (채널 %s)",
+                     config.VOICE_TIMEOUT_SECONDS // 3600, member, ch_name)
+            return True
+        except discord.Forbidden:
+            log.warning("통화방 퇴장 권한 없음 (멤버 이동 권한 필요): %s (채널 %s)", member, ch_name)
+            return False
+        except discord.HTTPException as e:
+            log.warning("통화방 자동 퇴장 실패 %s: %s", member, e)
+            return False
+
+    async def _seed_existing(self):
         guild = self.bot.main_guild()
         if guild is None:
             return
         now = time.monotonic()
+        limit = config.VOICE_TIMEOUT_SECONDS
         for ch_id in config.VOICE_TIMEOUT_CHANNEL_IDS:
             ch = guild.get_channel(ch_id)
             if ch is None:
                 continue
             for member in getattr(ch, "members", ()):
-                if not member.bot and member.id not in self._joined:
-                    self._joined[member.id] = (ch_id, now)
+                if member.bot:
+                    continue
+                if self._total_today(member.id, now) >= limit:
+                    await self._disconnect(member, f"하루 통화방 이용 한도({limit // 3600}시간) 초과")
+                    continue
+                if member.id not in self._joined:
+                    self._joined[member.id] = now
+
+    async def _ensure_loaded(self):
+        if self._loaded:
+            return
+        async with self._load_lock:
+            if self._loaded:
+                return
+            self._day = _today_kst()
+            try:
+                saved = await self.db.load_voice_daily(self._day)
+                for uid, sec in saved.items():
+                    self._used[uid] = float(sec)
+            except Exception as e:
+                log.error("일일 통화방 이용 기록 불러오기 실패: %s", e)
+            await self._seed_existing()
+            self._loaded = True
 
     @commands.Cog.listener()
     async def on_ready(self):
-        self._seed_existing()
+        await self._ensure_loaded()
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -61,48 +176,44 @@ class VoiceTimeout(commands.Cog):
     ):
         if member.bot or not self._is_main(member.guild):
             return
+        await self._ensure_loaded()
+        now = time.monotonic()
+        await self._rollover_if_needed(now)
+
         after_ch = after.channel
         if after_ch and after_ch.id in config.VOICE_TIMEOUT_CHANNEL_IDS:
-            cur = self._joined.get(member.id)
-            # 같은 통화방 안에서 음소거/화면공유 등 상태만 바뀔 때는 타이머를 유지한다.
-            if cur is None or cur[0] != after_ch.id:
-                self._joined[member.id] = (after_ch.id, time.monotonic())
+            limit = config.VOICE_TIMEOUT_SECONDS
+            if self._total_today(member.id, now) >= limit:
+                self._bank_active(member.id, now, keep_active=False)
+                await self._disconnect(member, f"하루 통화방 이용 한도({limit // 3600}시간) 초과")
+                return
+            if member.id not in self._joined:
+                self._joined[member.id] = now
         else:
-            self._joined.pop(member.id, None)
+            self._bank_active(member.id, now, keep_active=False)
 
     @tasks.loop(seconds=30)
     async def check_timeouts(self):
+        await self._ensure_loaded()
         guild = self.bot.main_guild()
-        if guild is None or not self._joined:
+        if guild is None:
             return
         now = time.monotonic()
+        await self._rollover_if_needed(now)
+
         limit = config.VOICE_TIMEOUT_SECONDS
-        expired = [
-            (uid, ch_id)
-            for uid, (ch_id, joined_at) in list(self._joined.items())
-            if now - joined_at >= limit
-        ]
-        for uid, ch_id in expired:
+        for uid in list(self._joined):
             member = guild.get_member(uid)
-            if member is None or not member.voice or not member.voice.channel:
-                self._joined.pop(uid, None)
+            ch = member.voice.channel if (member and member.voice) else None
+            if ch is None or ch.id not in config.VOICE_TIMEOUT_CHANNEL_IDS:
+                self._bank_active(uid, now, keep_active=False)
                 continue
-            ch = member.voice.channel
-            if ch.id != ch_id or ch.id not in config.VOICE_TIMEOUT_CHANNEL_IDS:
-                self._joined.pop(uid, None)
-                continue
-            ch_name = ch.name
-            try:
-                await member.move_to(
-                    None,
-                    reason=f"특정 통화방 {limit // 3600}시간 이상 체류 자동 퇴장",
-                )
-                self._joined.pop(uid, None)
-                log.info("🔇 통화방 %d시간 초과 자동 퇴장: %s (채널 %s)", limit // 3600, member, ch_name)
-            except discord.Forbidden:
-                log.warning("통화방 퇴장 권한 없음 (멤버 이동 권한 필요): %s (채널 %s)", member, ch_name)
-            except discord.HTTPException as e:
-                log.warning("통화방 자동 퇴장 실패 %s: %s", member, e)
+            total = self._bank_active(uid, now, keep_active=True)
+            if total >= limit:
+                kicked = await self._disconnect(member, f"하루 통화방 이용 한도({limit // 3600}시간) 초과")
+                if kicked:
+                    self._joined.pop(uid, None)
+        await self._flush()
 
     @check_timeouts.before_loop
     async def _wait_ready(self):
