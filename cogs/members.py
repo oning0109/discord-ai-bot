@@ -107,19 +107,45 @@ class Members(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
-        """종족 역할이 바뀌면 버퍼 및 DB에 즉시 반영"""
+        """종족 역할이나 프로필(아바타/이름)이 바뀌면 버퍼 및 DB에 즉시 반영"""
         if after.bot or not self._is_main(after.guild):
             return
-        t_before = team_of(before, config.ROLE_TEAM_MAP)
-        t_after = team_of(after, config.ROLE_TEAM_MAP)
-        if t_after and t_after != t_before:
-            buf = self._chat.get(after.id)
-            if buf is not None:
-                buf["team_id"] = t_after
-            try:
-                await self.db.upsert_members([member_row(after, 0)])
-            except Exception as e:
-                log.error("종족 변경 반영 실패 %s: %s", after, e)
+        mapping = config.ROLE_TEAM_MAP
+        before_ids = {r.id for r in before.roles if r.id in mapping}
+        after_ids = {r.id for r in after.roles if r.id in mapping}
+        profile_changed = (
+            (before.global_name or before.name) != (after.global_name or after.name)
+            or str(before.display_avatar.url) != str(after.display_avatar.url)
+        )
+        if before_ids == after_ids and not profile_changed:
+            return
+
+        added_ids = [r.id for r in after.roles if r.id in mapping and r.id not in before_ids]
+        if added_ids:
+            # 기존 역할을 빼기 전에 새 종족 역할을 먼저 부여해도 새 종족으로 즉시 반영한다.
+            t_after = mapping[added_ids[-1]]
+        else:
+            t_after = team_of(after, mapping)
+
+        row = member_row(after, 0)
+        row["team_id"] = t_after
+
+        buf = self._chat.get(after.id)
+        if buf is not None:
+            buf["team_id"] = t_after
+            buf["username"] = row["username"]
+            buf["avatar_url"] = row["avatar_url"]
+
+        try:
+            if before_ids != after_ids and t_after is None:
+                await self.db.ensure_profile(after)
+                await self.db.update_profile(after.id, {"team_id": None})
+            else:
+                await self.db.upsert_members([row])
+            if before_ids != after_ids:
+                log.info("🔄 종족 변경 반영: %s → %s", after, t_after or "없음")
+        except Exception as e:
+            log.error("종족 변경 반영 실패 %s: %s", after, e)
 
     # ── 전체 동기화 ───────────────────────────────────
     async def sync_all(self, force: bool = True) -> dict | None:
@@ -131,9 +157,23 @@ class Members(commands.Cog):
         members = {m.id: m for m in guild.members if not m.bot}
         states = await self.db.member_states()
 
-        to_upsert = [member_row(m, 0) for uid, m in members.items() if states.get(uid) is not True]
-        to_leave = [uid for uid, active in states.items() if active and uid not in members]
-        active = sum(states.values())
+        to_upsert, added, updated = [], 0, 0
+        for uid, m in members.items():
+            st = states.get(uid)
+            row = member_row(m, 0)
+            if st is None or not st["in_guild"]:
+                to_upsert.append(row)
+                added += 1
+            elif (
+                (row["team_id"] is not None and row["team_id"] != st["team_id"])
+                or row["username"] != st["username"]
+                or row["avatar_url"] != st["avatar_url"]
+            ):
+                to_upsert.append(row)
+                updated += 1
+
+        to_leave = [uid for uid, st in states.items() if st["in_guild"] and uid not in members]
+        active = sum(1 for st in states.values() if st["in_guild"])
         skipped = 0
         if not force and len(to_leave) > max(10, active * 0.3):
             skipped, to_leave = len(to_leave), []
@@ -141,7 +181,14 @@ class Members(commands.Cog):
         for i in range(0, len(to_upsert), 100):
             await self.db.upsert_members(to_upsert[i:i + 100])
         left = await self.db.mark_left(to_leave)
-        return {"guild": guild.name, "members": len(members), "added": len(to_upsert), "left": left, "skipped": skipped}
+        return {
+            "guild": guild.name,
+            "members": len(members),
+            "added": added,
+            "updated": updated,
+            "left": left,
+            "skipped": skipped,
+        }
 
     @commands.Cog.listener()
     async def on_ready(self):
@@ -155,9 +202,10 @@ class Members(commands.Cog):
                     f"⚠️ 멤버 동기화: DB에는 있는데 서버에 없는 사람이 {r['skipped']}명이라 자동 퇴장 처리를 멈췄어요. "
                     "맞다면 `/멤버동기화`로 직접 실행해 주세요."
                 )
-            if r and (r["added"] or r["left"]):
+            if r and (r["added"] or r["updated"] or r["left"]):
                 await self.notify(
                     f"🔄 멤버 동기화 ({r['guild']}): 추가·복구 {r['added']}명, "
+                    f"종족·프로필 갱신 {r['updated']}명, "
                     f"퇴장 처리 {r['left']}명 ({config.LEAVE_PURGE_DAYS}일 뒤 삭제)"
                 )
         except Exception as e:
@@ -188,7 +236,9 @@ class Members(commands.Cog):
             return
         await ctx.send(
             f"✅ **{r['guild']}** 멤버 {r['members']}명 기준으로 맞췄어요.\n"
-            f"• 추가·복구: {r['added']}명\n• 퇴장 처리: {r['left']}명 (돌아오지 않으면 {config.LEAVE_PURGE_DAYS}일 뒤 삭제)",
+            f"• 추가·복구: {r['added']}명\n"
+            f"• 종족·프로필 갱신: {r['updated']}명\n"
+            f"• 퇴장 처리: {r['left']}명 (돌아오지 않으면 {config.LEAVE_PURGE_DAYS}일 뒤 삭제)",
             ephemeral=True,
         )
 

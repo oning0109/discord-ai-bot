@@ -12,13 +12,14 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("rakko")
 
 COGS = (
-    "cogs.members",      # 입·퇴장 동기화 + 채팅 집계 + 생일
-    "cogs.profile",      # 등록/수정/조회/옵치연동/소유자 명령어
-    "cogs.lobby",        # 내전 모집·팀 편성·결과
-    "cogs.history",      # 전적/되돌리기/밸런스통계
-    "cogs.map_picker",   # 랜덤맵
-    "cogs.hero_picker",  # 랜덤캐릭터
-    "cogs.ask",          # 삭발봇 대화 (OpenAI 호환)
+    "cogs.members",        # 입·퇴장 동기화 + 채팅 집계 + 생일
+    "cogs.voice_timeout",  # 특정 통화방 장기 체류 자동 퇴장
+    "cogs.profile",        # 등록/수정/조회/옵치연동/소유자 명령어
+    "cogs.lobby",          # 내전 모집·팀 편성·결과
+    "cogs.history",        # 전적/되돌리기/밸런스통계
+    "cogs.map_picker",     # 랜덤맵
+    "cogs.hero_picker",    # 랜덤캐릭터
+    "cogs.ask",            # 삭발봇 대화 (OpenAI 호환)
 )
 
 

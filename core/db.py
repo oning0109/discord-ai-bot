@@ -120,12 +120,17 @@ class DB:
     async def purge_left(self, days: int) -> list:
         return await self.rpc("bot_purge_left", p_days=days) or []
 
-    async def member_states(self) -> dict[int, bool]:
-        rows = await self.select("user_profiles", select="discord_id,in_guild")
+    async def member_states(self) -> dict[int, dict]:
+        rows = await self.select("user_profiles", select="discord_id,in_guild,team_id,username,avatar_url")
         out = {}
         for r in rows:
             try:
-                out[int(r["discord_id"])] = bool(r.get("in_guild", True))
+                out[int(r["discord_id"])] = {
+                    "in_guild": bool(r.get("in_guild", True)),
+                    "team_id": r.get("team_id"),
+                    "username": r.get("username"),
+                    "avatar_url": r.get("avatar_url"),
+                }
             except (TypeError, ValueError):
                 pass
         return out
@@ -200,7 +205,7 @@ class DB:
 
 def team_of(member, role_team_map: dict | None = None) -> str | None:
     mapping = config.ROLE_TEAM_MAP if role_team_map is None else role_team_map
-    for role in getattr(member, "roles", ()):
+    for role in reversed(getattr(member, "roles", ())):
         tid = mapping.get(role.id)
         if tid:
             return tid
