@@ -1,10 +1,11 @@
-"""특정 통화방 일일 누적 이용 시간 제한 (KST 기준 하루 총 6시간)
+"""특정 통화방 일일 누적 이용 시간 제한 (KST 기준 하루 총 6시간) + 실시간 접속 현황 DB 반영
 
 * config.VOICE_TIMEOUT_CHANNEL_IDS 에 포함된 통화방 이용 시간을 유저별로 KST 날짜 단위로 합산한다.
 * 중간에 나갔다가 다시 들어가거나 대상 통화방 간에 이동해도 같은 날 누적 시간이 유지된다.
 * 하루 총 이용 시간이 config.VOICE_TIMEOUT_SECONDS(기본 6시간)에 도달하면 즉시 퇴장시키며,
   같은 날 다시 입장해도 즉시 퇴장시킨다.
-* 누적 시간은 메모리에서 집계하고 주기적으로 DB(bot_voice_daily)에 저장해 봇 재시작 후에도 유지된다.
+* 누적 시간과 현재 접속 중인 통화방을 DB(bot_voice_daily)에 저장해 봇 재시작 후에도 유지되고,
+  웹사이트 관리자 페이지에서 실시간으로 확인할 수 있다.
 """
 import asyncio
 import datetime
@@ -33,9 +34,10 @@ class VoiceTimeout(commands.Cog):
         self.bot = bot
         self.db = bot.db
         self._day: str = _today_kst()
-        self._used: dict[int, float] = {}     # user_id → 오늘 누적된 초(이미 정산된 시간)
-        self._joined: dict[int, float] = {}   # user_id → 현재 활성 구간 시작 monotonic()
-        self._dirty: set[int] = set()         # DB 반영 대기 user_id
+        self._used: dict[int, float] = {}                  # user_id → 오늘 누적된 초(이미 정산된 시간)
+        self._joined: dict[int, float] = {}                # user_id → 현재 활성 구간 시작 monotonic()
+        self._active_ch: dict[int, tuple[str, str]] = {}   # user_id → (channel_id, channel_name)
+        self._dirty: set[int] = set()                      # DB 반영 대기 user_id
         self._loaded = False
         self._load_lock = asyncio.Lock()
 
@@ -50,9 +52,13 @@ class VoiceTimeout(commands.Cog):
         now = time.monotonic()
         for uid in list(self._joined):
             self._bank_active(uid, now, keep_active=False)
+            self._set_active_ch(uid, None)
+        for uid in list(self._active_ch):
+            self._set_active_ch(uid, None)
         await self._flush()
         self._used.clear()
         self._joined.clear()
+        self._active_ch.clear()
         self._dirty.clear()
         self._loaded = False
 
@@ -65,6 +71,19 @@ class VoiceTimeout(commands.Cog):
         if uid in self._joined:
             base += max(0.0, now - self._joined[uid])
         return base
+
+    def _set_active_ch(self, uid: int, ch) -> bool:
+        if ch is None:
+            if self._active_ch.pop(uid, None) is not None:
+                self._dirty.add(uid)
+                return True
+            return False
+        val = (str(ch.id), ch.name)
+        if self._active_ch.get(uid) != val:
+            self._active_ch[uid] = val
+            self._dirty.add(uid)
+            return True
+        return False
 
     def _bank_active(self, uid: int, now: float, *, keep_active: bool) -> float:
         if uid not in self._joined:
@@ -85,7 +104,14 @@ class VoiceTimeout(commands.Cog):
             return
         dirty_ids = list(self._dirty)
         self._dirty.clear()
-        payload = {uid: int(self._used.get(uid, 0)) for uid in dirty_ids}
+        payload = {}
+        for uid in dirty_ids:
+            ch_info = self._active_ch.get(uid)
+            payload[uid] = {
+                "used_seconds": int(self._used.get(uid, 0)),
+                "active_channel_id": ch_info[0] if ch_info else None,
+                "active_channel_name": ch_info[1] if ch_info else None,
+            }
         try:
             await self.db.save_voice_daily(self._day, payload)
         except Exception as e:
@@ -96,8 +122,10 @@ class VoiceTimeout(commands.Cog):
         cur_day = _today_kst()
         if cur_day == self._day:
             return
+        saved_active = dict(self._active_ch)
         for uid in list(self._joined):
             self._bank_active(uid, now, keep_active=True)
+            self._set_active_ch(uid, None)
         await self._flush()
         old_day = self._day
         self._day = cur_day
@@ -105,6 +133,11 @@ class VoiceTimeout(commands.Cog):
         self._dirty.clear()
         for uid in list(self._joined):
             self._joined[uid] = now
+            self._used[uid] = 0.0
+            if uid in saved_active:
+                self._active_ch[uid] = saved_active[uid]
+            self._dirty.add(uid)
+        await self._flush()
         log.info("🕛 통화방 일일 이용 시간 초기화 (KST %s → %s)", old_day, cur_day)
         try:
             await self.db.delete_old_voice_daily(_old_cutoff_kst(7))
@@ -157,11 +190,16 @@ class VoiceTimeout(commands.Cog):
                 if member.bot:
                     continue
                 if self._total_today(uid, now) >= limit:
-                    await self._disconnect(member, f"하루 통화방 이용 한도({limit // 3600}시간) 초과", channel=ch)
-                    self._joined.pop(uid, None)
+                    kicked = await self._disconnect(member, f"하루 통화방 이용 한도({limit // 3600}시간) 초과", channel=ch)
+                    if kicked:
+                        self._joined.pop(uid, None)
+                        self._set_active_ch(uid, None)
                     continue
                 if uid not in self._joined:
                     self._joined[uid] = now
+                    self._used.setdefault(uid, 0.0)
+                    self._dirty.add(uid)
+                self._set_active_ch(uid, ch)
 
     async def _ensure_loaded(self) -> bool:
         if self._loaded:
@@ -174,11 +212,13 @@ class VoiceTimeout(commands.Cog):
                 saved = await self.db.load_voice_daily(self._day)
                 for uid, sec in saved.items():
                     self._used[uid] = max(self._used.get(uid, 0.0), float(sec))
+                await self.db.clear_active_voice(self._day)
                 self._loaded = True
             except Exception as e:
                 log.error("일일 통화방 이용 기록 불러오기 실패 (다음 주기에 재시도): %s", e)
                 return False
             await self._seed_existing()
+            await self._flush()
             return True
 
     @commands.Cog.listener()
@@ -186,12 +226,14 @@ class VoiceTimeout(commands.Cog):
         just_loaded = await self._ensure_loaded()
         if not just_loaded and self._loaded:
             await self._seed_existing()
+            await self._flush()
 
     @commands.Cog.listener()
     async def on_resumed(self):
         await self._ensure_loaded()
         await self._rollover_if_needed(time.monotonic())
         await self._seed_existing()
+        await self._flush()
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -211,12 +253,25 @@ class VoiceTimeout(commands.Cog):
             limit = config.VOICE_TIMEOUT_SECONDS
             if self._total_today(member.id, now) >= limit:
                 self._bank_active(member.id, now, keep_active=False)
-                await self._disconnect(member, f"하루 통화방 이용 한도({limit // 3600}시간) 초과", channel=after_ch)
+                kicked = await self._disconnect(member, f"하루 통화방 이용 한도({limit // 3600}시간) 초과", channel=after_ch)
+                if kicked:
+                    self._set_active_ch(member.id, None)
+                await self._flush()
                 return
-            if member.id not in self._joined:
+            is_new = member.id not in self._joined
+            if is_new:
                 self._joined[member.id] = now
+                self._used.setdefault(member.id, 0.0)
+                self._dirty.add(member.id)
+            ch_changed = self._set_active_ch(member.id, after_ch)
+            if is_new or ch_changed:
+                await self._flush()
         else:
+            had_state = member.id in self._joined or member.id in self._active_ch
             self._bank_active(member.id, now, keep_active=False)
+            self._set_active_ch(member.id, None)
+            if had_state:
+                await self._flush()
 
     @tasks.loop(seconds=30)
     async def check_timeouts(self):
@@ -247,12 +302,15 @@ class VoiceTimeout(commands.Cog):
                         break
             if ch is None or ch.id not in config.VOICE_TIMEOUT_CHANNEL_IDS or member is None:
                 self._bank_active(uid, now, keep_active=False)
+                self._set_active_ch(uid, None)
                 continue
             total = self._bank_active(uid, now, keep_active=True)
+            self._set_active_ch(uid, ch)
             if total >= limit:
                 kicked = await self._disconnect(member, f"하루 통화방 이용 한도({limit // 3600}시간) 초과", channel=ch)
                 if kicked:
                     self._joined.pop(uid, None)
+                    self._set_active_ch(uid, None)
                     kicked_now.add(uid)
 
         # 게이트웨이 끊김/RESUMED 등으로 입장 이벤트를 놓친 인원도 주기적으로 스캔한다.
