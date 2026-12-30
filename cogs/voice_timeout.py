@@ -111,8 +111,8 @@ class VoiceTimeout(commands.Cog):
         except Exception as e:
             log.warning("오래된 통화방 이용 기록 정리 실패: %s", e)
 
-    async def _disconnect(self, member: discord.Member, reason: str) -> bool:
-        ch = member.voice.channel if member.voice else None
+    async def _disconnect(self, member: discord.Member, reason: str, *, channel=None) -> bool:
+        ch = channel or (member.voice.channel if member.voice else None)
         if ch is None:
             return True
         ch_name = ch.name
@@ -128,7 +128,7 @@ class VoiceTimeout(commands.Cog):
             log.warning("통화방 자동 퇴장 실패 %s: %s", member, e)
             return False
 
-    async def _seed_existing(self):
+    async def _seed_existing(self, skip_ids: set[int] = ()):
         guild = self.bot.main_guild()
         if guild is None:
             return
@@ -139,10 +139,11 @@ class VoiceTimeout(commands.Cog):
             if ch is None:
                 continue
             for member in getattr(ch, "members", ()):
-                if member.bot:
+                if member.bot or member.id in skip_ids:
                     continue
                 if self._total_today(member.id, now) >= limit:
-                    await self._disconnect(member, f"하루 통화방 이용 한도({limit // 3600}시간) 초과")
+                    await self._disconnect(member, f"하루 통화방 이용 한도({limit // 3600}시간) 초과", channel=ch)
+                    self._joined.pop(member.id, None)
                     continue
                 if member.id not in self._joined:
                     self._joined[member.id] = now
@@ -168,6 +169,12 @@ class VoiceTimeout(commands.Cog):
         await self._ensure_loaded()
 
     @commands.Cog.listener()
+    async def on_resumed(self):
+        await self._ensure_loaded()
+        await self._rollover_if_needed(time.monotonic())
+        await self._seed_existing()
+
+    @commands.Cog.listener()
     async def on_voice_state_update(
         self,
         member: discord.Member,
@@ -185,7 +192,7 @@ class VoiceTimeout(commands.Cog):
             limit = config.VOICE_TIMEOUT_SECONDS
             if self._total_today(member.id, now) >= limit:
                 self._bank_active(member.id, now, keep_active=False)
-                await self._disconnect(member, f"하루 통화방 이용 한도({limit // 3600}시간) 초과")
+                await self._disconnect(member, f"하루 통화방 이용 한도({limit // 3600}시간) 초과", channel=after_ch)
                 return
             if member.id not in self._joined:
                 self._joined[member.id] = now
@@ -202,6 +209,7 @@ class VoiceTimeout(commands.Cog):
         await self._rollover_if_needed(now)
 
         limit = config.VOICE_TIMEOUT_SECONDS
+        kicked_now: set[int] = set()
         for uid in list(self._joined):
             member = guild.get_member(uid)
             ch = member.voice.channel if (member and member.voice) else None
@@ -210,9 +218,13 @@ class VoiceTimeout(commands.Cog):
                 continue
             total = self._bank_active(uid, now, keep_active=True)
             if total >= limit:
-                kicked = await self._disconnect(member, f"하루 통화방 이용 한도({limit // 3600}시간) 초과")
+                kicked = await self._disconnect(member, f"하루 통화방 이용 한도({limit // 3600}시간) 초과", channel=ch)
                 if kicked:
                     self._joined.pop(uid, None)
+                    kicked_now.add(uid)
+
+        # 게이트웨이 끊김/RESUMED 등으로 입장 이벤트를 놓친 인원도 주기적으로 스캔한다.
+        await self._seed_existing(skip_ids=kicked_now)
         await self._flush()
 
     @check_timeouts.before_loop
